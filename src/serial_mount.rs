@@ -462,7 +462,7 @@ impl Mount for SerialMount {
             return Err(MountError::BelowHorizon(position.altitude));
         }
 
-        log::info!(
+        log::debug!(
             "Starting Alt-Az slew to Az={:.2}°, Alt={:.2}°",
             position.azimuth,
             position.altitude
@@ -510,7 +510,7 @@ impl Mount for SerialMount {
             if az_abs < TOLERANCE_DEG && alt_abs < TOLERANCE_DEG {
                 // Stop all motion
                 self.send_command_no_response(Protocol::stop_all())?;
-                log::info!(
+                log::debug!(
                     "Slew complete. Final position: Az={:.2}°, Alt={:.2}°",
                     current.azimuth,
                     current.altitude

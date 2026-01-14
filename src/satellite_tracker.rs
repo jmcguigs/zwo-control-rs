@@ -1,4 +1,4 @@
-//! Satellite tracking module using keplemon for TLE propagation.
+//! Satellite tracking module using space-dust for TLE propagation.
 //!
 //! This module provides satellite tracking capabilities for ZWO mounts,
 //! allowing you to track satellites, ISS, and other space objects using
@@ -31,12 +31,11 @@
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use keplemon::bodies::{Observatory, Satellite};
-use keplemon::elements::TLE;
-use keplemon::enums::{ReferenceFrame, TimeSystem};
-use keplemon::time::{Epoch, TimeSpan};
+use space_dust::observations::Observations;
+use space_dust::state::GeodeticState;
+use space_dust::tle::Tle;
 
-use crate::coordinates::{Coordinates, EquatorialPosition, HorizontalPosition, TrackingRates};
+use crate::coordinates::{EquatorialPosition, HorizontalPosition, TrackingRates};
 use crate::error::{MountError, MountResult};
 use crate::mount::{Mount, SiteLocation};
 
@@ -45,6 +44,101 @@ pub const DEFAULT_MIN_ELEVATION: f64 = 10.0;
 
 /// Default tracking update interval in milliseconds.
 pub const DEFAULT_UPDATE_INTERVAL_MS: u64 = 100;
+
+/// Default pre-slew time in seconds (how early to slew to AOS position).
+pub const DEFAULT_PRE_SLEW_SEC: f64 = 30.0;
+
+/// Default minimum azimuth limit for cable wrap prevention (degrees).
+pub const DEFAULT_AZ_MIN_LIMIT: f64 = -180.0;
+
+/// Default maximum azimuth limit for cable wrap prevention (degrees).
+pub const DEFAULT_AZ_MAX_LIMIT: f64 = 540.0;
+
+/// Default altitude lower limit (degrees).
+pub const DEFAULT_ALT_MIN_LIMIT: f64 = 0.0;
+
+/// Default altitude upper limit (degrees).
+pub const DEFAULT_ALT_MAX_LIMIT: f64 = 90.0;
+
+/// PID controller for smooth tracking.
+#[derive(Debug, Clone)]
+pub struct PidController {
+    /// Proportional gain
+    pub kp: f64,
+    /// Integral gain
+    pub ki: f64,
+    /// Derivative gain
+    pub kd: f64,
+    /// Accumulated integral error
+    integral: f64,
+    /// Previous error for derivative calculation
+    prev_error: f64,
+    /// Maximum integral windup limit
+    pub integral_limit: f64,
+    /// Output limit (max correction in deg/s)
+    pub output_limit: f64,
+}
+
+impl PidController {
+    /// Create a new PID controller with the given gains.
+    pub fn new(kp: f64, ki: f64, kd: f64) -> Self {
+        Self {
+            kp,
+            ki,
+            kd,
+            integral: 0.0,
+            prev_error: 0.0,
+            integral_limit: 10.0,
+            output_limit: 5.0,
+        }
+    }
+
+    /// Reset the controller state.
+    pub fn reset(&mut self) {
+        self.integral = 0.0;
+        self.prev_error = 0.0;
+    }
+
+    /// Update the controller with a new error value.
+    ///
+    /// # Arguments
+    /// * `error` - Current error (target - actual) in degrees
+    /// * `dt` - Time step in seconds
+    ///
+    /// # Returns
+    /// Correction rate in degrees per second
+    pub fn update(&mut self, error: f64, dt: f64) -> f64 {
+        if dt <= 0.0 {
+            return 0.0;
+        }
+
+        // Proportional term
+        let p_term = self.kp * error;
+
+        // Integral term with anti-windup
+        self.integral += error * dt;
+        self.integral = self
+            .integral
+            .clamp(-self.integral_limit, self.integral_limit);
+        let i_term = self.ki * self.integral;
+
+        // Derivative term
+        let derivative = (error - self.prev_error) / dt;
+        let d_term = self.kd * derivative;
+        self.prev_error = error;
+
+        // Combined output with limiting
+        let output = p_term + i_term + d_term;
+        output.clamp(-self.output_limit, self.output_limit)
+    }
+}
+
+impl Default for PidController {
+    fn default() -> Self {
+        // Default gains tuned for satellite tracking
+        Self::new(2.0, 0.1, 0.5)
+    }
+}
 
 /// Satellite pass information.
 #[derive(Debug, Clone)]
@@ -156,6 +250,32 @@ pub struct TrackingConfig {
     pub use_rate_tracking: bool,
     /// Maximum slew rate (deg/sec) - limits goto speed
     pub max_slew_rate: f64,
+    /// Pre-slew time in seconds (how early to slew to AOS position)
+    pub pre_slew_sec: f64,
+    /// PID proportional gain for azimuth tracking
+    pub pid_kp_az: f64,
+    /// PID integral gain for azimuth tracking
+    pub pid_ki_az: f64,
+    /// PID derivative gain for azimuth tracking
+    pub pid_kd_az: f64,
+    /// PID proportional gain for altitude tracking
+    pub pid_kp_alt: f64,
+    /// PID integral gain for altitude tracking
+    pub pid_ki_alt: f64,
+    /// PID derivative gain for altitude tracking
+    pub pid_kd_alt: f64,
+    /// Minimum azimuth limit for cable wrap prevention (degrees)
+    /// Mount will not track below this azimuth
+    pub az_min_limit: f64,
+    /// Maximum azimuth limit for cable wrap prevention (degrees)
+    /// Mount will not track above this azimuth
+    pub az_max_limit: f64,
+    /// Minimum altitude limit (degrees)
+    pub alt_min_limit: f64,
+    /// Maximum altitude limit (degrees)
+    pub alt_max_limit: f64,
+    /// Enable cable wrap prevention
+    pub enable_cable_wrap_prevention: bool,
 }
 
 impl Default for TrackingConfig {
@@ -166,24 +286,69 @@ impl Default for TrackingConfig {
             lead_time_sec: 0.5,
             use_rate_tracking: true,
             max_slew_rate: 5.0,
+            pre_slew_sec: DEFAULT_PRE_SLEW_SEC,
+            // Default PID gains for Az/Alt tracking
+            pid_kp_az: 2.0,
+            pid_ki_az: 0.1,
+            pid_kd_az: 0.5,
+            pid_kp_alt: 2.0,
+            pid_ki_alt: 0.1,
+            pid_kd_alt: 0.5,
+            // Cable wrap prevention limits
+            az_min_limit: DEFAULT_AZ_MIN_LIMIT,
+            az_max_limit: DEFAULT_AZ_MAX_LIMIT,
+            alt_min_limit: DEFAULT_ALT_MIN_LIMIT,
+            alt_max_limit: DEFAULT_ALT_MAX_LIMIT,
+            enable_cable_wrap_prevention: true,
         }
     }
 }
 
-/// Satellite tracker using keplemon for orbit propagation.
+/// Cable wrap state tracking
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CableWrapState {
+    /// Mount is within safe limits
+    Safe,
+    /// Mount is approaching a limit
+    Warning,
+    /// Mount has reached a limit and cannot continue in this direction
+    AtLimit,
+}
+
+/// Result of checking cable wrap limits
+#[derive(Debug, Clone)]
+pub struct CableWrapCheck {
+    /// Current cable wrap state
+    pub state: CableWrapState,
+    /// Current unwrapped azimuth (can be outside 0-360 range)
+    pub unwrapped_az: f64,
+    /// Distance to minimum limit (negative if past limit)
+    pub distance_to_min: f64,
+    /// Distance to maximum limit (negative if past limit)
+    pub distance_to_max: f64,
+    /// Suggested safe azimuth if at limit
+    pub safe_azimuth: Option<f64>,
+}
+
+/// Satellite tracker using space-dust for orbit propagation.
 pub struct SatelliteTracker {
-    /// The satellite being tracked
-    satellite: Satellite,
     /// TLE data
-    tle: TLE,
-    /// Observer location as keplemon Observatory
-    observatory: Observatory,
+    tle: Tle,
+    /// Satellite name (optional, from 3-line TLE)
+    name: Option<String>,
+    /// Observer location as space-dust GeodeticState
+    observer: GeodeticState,
     /// Observer site location
     site_location: SiteLocation,
     /// Tracking configuration
     config: TrackingConfig,
     /// Last calculated state
     last_state: Option<TrackingState>,
+    /// Current unwrapped azimuth for cable wrap tracking
+    /// This tracks cumulative rotation, not just 0-360 position
+    unwrapped_azimuth: f64,
+    /// Whether the unwrapped azimuth has been initialized
+    azimuth_initialized: bool,
     /// Time of last update
     last_update: Option<Instant>,
 }
@@ -203,17 +368,18 @@ impl SatelliteTracker {
     /// )?;
     /// ```
     pub fn from_tle(line1: &str, line2: &str) -> MountResult<Self> {
-        let tle = TLE::from_two_lines(line1, line2).map_err(|e| MountError::satellite_error(e))?;
-
-        let satellite = Satellite::from(tle.clone());
+        let tle =
+            Tle::parse(line1, line2).map_err(|e| MountError::satellite_error(e.to_string()))?;
 
         Ok(Self {
-            satellite,
             tle,
-            observatory: Observatory::new(0.0, 0.0, 0.0),
+            name: None,
+            observer: GeodeticState::new(0.0, 0.0, 0.0),
             site_location: SiteLocation::default(),
             config: TrackingConfig::default(),
             last_state: None,
+            unwrapped_azimuth: 0.0,
+            azimuth_initialized: false,
             last_update: None,
         })
     }
@@ -225,20 +391,155 @@ impl SatelliteTracker {
     /// * `line1` - First line of TLE
     /// * `line2` - Second line of TLE
     pub fn from_tle_with_name(name: &str, line1: &str, line2: &str) -> MountResult<Self> {
-        let tle = TLE::from_three_lines(name, line1, line2)
-            .map_err(|e| MountError::satellite_error(e))?;
-
-        let satellite = Satellite::from(tle.clone());
+        let tle = Tle::parse_3le(name, line1, line2)
+            .map_err(|e| MountError::satellite_error(e.to_string()))?;
 
         Ok(Self {
-            satellite,
             tle,
-            observatory: Observatory::new(0.0, 0.0, 0.0),
+            name: Some(name.trim().to_string()),
+            observer: GeodeticState::new(0.0, 0.0, 0.0),
             site_location: SiteLocation::default(),
             config: TrackingConfig::default(),
             last_state: None,
+            unwrapped_azimuth: 0.0,
+            azimuth_initialized: false,
             last_update: None,
         })
+    }
+
+    /// Initialize the unwrapped azimuth from the current mount position.
+    /// Call this before starting tracking to establish the reference point.
+    pub fn initialize_cable_wrap(&mut self, current_azimuth: f64) {
+        self.unwrapped_azimuth = current_azimuth;
+        self.azimuth_initialized = true;
+        log::info!(
+            "Cable wrap tracking initialized at Az {:.1}°",
+            current_azimuth
+        );
+    }
+
+    /// Update the unwrapped azimuth based on a new position.
+    /// This tracks cumulative rotation to detect cable wrap.
+    fn update_unwrapped_azimuth(&mut self, new_azimuth: f64) {
+        if !self.azimuth_initialized {
+            self.initialize_cable_wrap(new_azimuth);
+            return;
+        }
+
+        // Calculate the shortest angular difference
+        let mut delta = new_azimuth - (self.unwrapped_azimuth.rem_euclid(360.0));
+
+        // Normalize to [-180, 180] to handle wrap-around
+        if delta > 180.0 {
+            delta -= 360.0;
+        } else if delta < -180.0 {
+            delta += 360.0;
+        }
+
+        self.unwrapped_azimuth += delta;
+    }
+
+    /// Check cable wrap limits and return the current state.
+    pub fn check_cable_wrap(&self, target_azimuth: f64) -> CableWrapCheck {
+        if !self.config.enable_cable_wrap_prevention {
+            return CableWrapCheck {
+                state: CableWrapState::Safe,
+                unwrapped_az: self.unwrapped_azimuth,
+                distance_to_min: f64::MAX,
+                distance_to_max: f64::MAX,
+                safe_azimuth: None,
+            };
+        }
+
+        // Calculate what the unwrapped azimuth would be after moving to target
+        let mut delta = target_azimuth - (self.unwrapped_azimuth.rem_euclid(360.0));
+        if delta > 180.0 {
+            delta -= 360.0;
+        } else if delta < -180.0 {
+            delta += 360.0;
+        }
+        let projected_unwrapped = self.unwrapped_azimuth + delta;
+
+        let distance_to_min = projected_unwrapped - self.config.az_min_limit;
+        let distance_to_max = self.config.az_max_limit - projected_unwrapped;
+
+        // Warning threshold: 30 degrees from limit
+        const WARNING_THRESHOLD: f64 = 30.0;
+
+        let state = if distance_to_min < 0.0 || distance_to_max < 0.0 {
+            CableWrapState::AtLimit
+        } else if distance_to_min < WARNING_THRESHOLD || distance_to_max < WARNING_THRESHOLD {
+            CableWrapState::Warning
+        } else {
+            CableWrapState::Safe
+        };
+
+        // Calculate safe azimuth if at limit
+        let safe_azimuth = if state == CableWrapState::AtLimit {
+            if distance_to_min < 0.0 {
+                // Past minimum, suggest moving to minimum + margin
+                Some((self.config.az_min_limit + 10.0).rem_euclid(360.0))
+            } else {
+                // Past maximum, suggest moving to maximum - margin
+                Some((self.config.az_max_limit - 10.0).rem_euclid(360.0))
+            }
+        } else {
+            None
+        };
+
+        CableWrapCheck {
+            state,
+            unwrapped_az: projected_unwrapped,
+            distance_to_min,
+            distance_to_max,
+            safe_azimuth,
+        }
+    }
+
+    /// Get the current unwrapped azimuth.
+    pub fn get_unwrapped_azimuth(&self) -> f64 {
+        self.unwrapped_azimuth
+    }
+
+    /// Check if a target position is safe considering cable wrap limits.
+    /// Returns true if the target is within limits, false otherwise.
+    pub fn is_position_safe(&self, target_azimuth: f64) -> bool {
+        let check = self.check_cable_wrap(target_azimuth);
+        check.state != CableWrapState::AtLimit
+    }
+
+    /// Create a safe horizontal position clamped to configured limits.
+    /// This ensures the mount never receives commands that could cause:
+    /// - Negative elevation (which can flip the mount)
+    /// - Elevation above maximum limit
+    ///
+    /// # Arguments
+    /// * `azimuth` - Desired azimuth in degrees
+    /// * `altitude` - Desired altitude in degrees
+    ///
+    /// # Returns
+    /// A HorizontalPosition with altitude clamped to safe limits
+    pub fn safe_horizontal_position(&self, azimuth: f64, altitude: f64) -> HorizontalPosition {
+        let safe_alt = altitude.clamp(self.config.alt_min_limit, self.config.alt_max_limit);
+        let safe_az = azimuth.rem_euclid(360.0);
+
+        if (safe_alt - altitude).abs() > 0.01 {
+            log::debug!(
+                "Altitude clamped from {:.2}° to {:.2}° (limits: {:.1}° to {:.1}°)",
+                altitude,
+                safe_alt,
+                self.config.alt_min_limit,
+                self.config.alt_max_limit
+            );
+        }
+
+        HorizontalPosition::new(safe_az, safe_alt)
+    }
+
+    /// Check if an altitude value is within safe limits.
+    /// Returns true if altitude is safe, false if it would be clamped.
+    pub fn is_altitude_safe(&self, altitude: f64) -> bool {
+        altitude >= self.config.alt_min_limit && altitude <= self.config.alt_max_limit
     }
 
     /// Set the observer location.
@@ -248,7 +549,8 @@ impl SatelliteTracker {
     /// * `longitude` - Observer longitude in degrees (positive = East)
     /// * `altitude` - Observer altitude in meters
     pub fn set_observer_location(&mut self, latitude: f64, longitude: f64, altitude: f64) {
-        self.observatory = Observatory::new(latitude, longitude, altitude / 1000.0); // keplemon uses km
+        // space-dust uses km for altitude
+        self.observer = GeodeticState::new(latitude, longitude, altitude / 1000.0);
         self.site_location = SiteLocation::new(latitude, longitude, altitude);
         log::info!(
             "Observer location set to lat={:.4}°, lon={:.4}°, alt={:.1}m",
@@ -270,20 +572,19 @@ impl SatelliteTracker {
 
     /// Get the satellite name.
     pub fn get_name(&self) -> String {
-        self.tle
-            .get_name()
-            .unwrap_or_else(|| format!("NORAD {}", self.tle.norad_id))
+        self.name
+            .clone()
+            .unwrap_or_else(|| format!("NORAD {}", self.tle.catalog_number()))
     }
 
     /// Get the NORAD catalog ID.
     pub fn get_norad_id(&self) -> i32 {
-        self.tle.norad_id
+        self.tle.catalog_number().parse().unwrap_or(0)
     }
 
     /// Get the TLE epoch.
     pub fn get_tle_epoch(&self) -> DateTime<Utc> {
-        let epoch = self.tle.get_epoch();
-        datetime_from_epoch(epoch)
+        self.tle.epoch()
     }
 
     /// Get the current tracking state.
@@ -294,48 +595,44 @@ impl SatelliteTracker {
 
     /// Get the tracking state at a specific time.
     pub fn get_state_at_time(&mut self, time: DateTime<Utc>) -> MountResult<TrackingState> {
-        let epoch = epoch_from_datetime(time);
+        // Propagate satellite to the given time
+        let teme_state = self
+            .tle
+            .propagate(&time)
+            .map_err(|e| MountError::satellite_error(e.to_string()))?;
 
-        // Get topocentric position from observatory
-        let topo = self
-            .observatory
-            .get_topocentric_to_satellite(epoch, &self.satellite, ReferenceFrame::TEME)
-            .map_err(|e| MountError::satellite_error(e))?;
+        // Convert to ECI for observation calculations
+        let eci_state = teme_state.to_eci();
 
-        let ra = topo.right_ascension;
-        let dec = topo.declination;
-        let range = topo.range.unwrap_or(0.0);
-        let range_rate = topo.range_rate.unwrap_or(0.0);
+        // Compute RA/Dec with rates from observer to satellite
+        let ra_dec = Observations::compute_ra_dec_with_rates(&self.observer, &eci_state);
 
-        // Calculate rates by computing position slightly in the future
-        let dt_sec = 1.0;
-        let future_epoch = epoch + TimeSpan::from_seconds(dt_sec);
+        // Extract values from RA/Dec observation
+        let ra_deg = ra_dec.ra_deg();
+        let dec_deg = ra_dec.dec_deg();
+        let range = ra_dec.range.unwrap_or(0.0);
+        let range_rate = ra_dec.range_rate.unwrap_or(0.0);
 
-        let future_topo = self
-            .observatory
-            .get_topocentric_to_satellite(future_epoch, &self.satellite, ReferenceFrame::TEME)
-            .map_err(|e| MountError::satellite_error(e))?;
-
-        // Calculate rates in arcsec/sec
-        let ra_rate = (future_topo.right_ascension - ra) * 3600.0 / dt_sec;
-        let dec_rate = (future_topo.declination - dec) * 3600.0 / dt_sec;
+        // Convert RA rate and Dec rate from rad/s to arcsec/s
+        // rad/s * (180/pi) * 3600 = arcsec/s
+        let ra_rate_arcsec = ra_dec.right_ascension_rate.unwrap_or(0.0) * 206264.806;
+        let dec_rate_arcsec = ra_dec.declination_rate.unwrap_or(0.0) * 206264.806;
 
         // Convert RA from degrees to hours
-        let ra_hours = ra / 15.0;
+        let ra_hours = ra_deg / 15.0;
 
-        // Calculate Az/Alt from RA/Dec
-        let equatorial = EquatorialPosition::new(ra_hours, dec);
-        let lst = Coordinates::julian_to_lst(
-            epoch.days_since_1950 + 2433281.5, // Convert to JD
-            self.site_location.longitude,
-        );
-        let horizontal = equatorial.to_horizontal(self.site_location.latitude, lst);
+        let equatorial = EquatorialPosition::new(ra_hours, dec_deg);
+
+        // Convert RA/Dec to Az/El using space-dust's conversion function
+        // This properly handles the local sidereal time calculation
+        let az_el = Observations::ra_dec_to_az_el(&ra_dec, &self.observer);
+        let horizontal = HorizontalPosition::new(az_el.azimuth_deg(), az_el.elevation_deg());
 
         let state = TrackingState {
             equatorial,
             horizontal,
-            ra_rate,
-            dec_rate,
+            ra_rate: ra_rate_arcsec,
+            dec_rate: dec_rate_arcsec,
             range_km: range,
             range_rate_km_s: range_rate,
             timestamp: time,
@@ -543,8 +840,10 @@ impl SatelliteTracker {
     /// Start continuous tracking on a mount.
     ///
     /// This method runs a tracking loop that continuously updates the mount
-    /// position to follow the satellite. It returns when the satellite sets
-    /// below the minimum elevation.
+    /// position to follow the satellite using PID control in Az/Alt coordinates.
+    ///
+    /// If the satellite is below the horizon, it will wait for it to rise.
+    /// The mount will pre-slew to the AOS position before the satellite becomes visible.
     ///
     /// # Arguments
     /// * `mount` - The mount to control
@@ -559,56 +858,253 @@ impl SatelliteTracker {
             mount.unpark()?;
         }
 
-        // Initial slew to satellite position
-        let initial_state = self.get_current_state()?;
-        if !initial_state.is_visible {
-            return Err(MountError::BelowHorizon(initial_state.horizontal.altitude));
+        // Ensure mount is in Alt-Az mode for satellite tracking
+        mount.set_altaz_mode()?;
+
+        // Check current state
+        let mut state = self.get_current_state()?;
+
+        // If satellite is below horizon, wait for it to rise
+        if !state.is_visible {
+            log::info!(
+                "Satellite {} is below horizon (El: {:.1}°), searching for next pass...",
+                self.get_name(),
+                state.horizontal.altitude
+            );
+
+            // Find the next pass
+            let next_pass = self.find_next_pass(Utc::now(), 24.0)?;
+
+            match next_pass {
+                Some(pass) => {
+                    log::info!(
+                        "Next pass: AOS at {} UTC, Max El: {:.1}°",
+                        pass.aos_time.format("%H:%M:%S"),
+                        pass.max_elevation
+                    );
+
+                    // Calculate when to start slewing (pre_slew_sec before AOS)
+                    let pre_slew_time = pass.aos_time
+                        - chrono::Duration::milliseconds(
+                            (self.config.pre_slew_sec * 1000.0) as i64,
+                        );
+
+                    // Wait until pre-slew time
+                    loop {
+                        let now = Utc::now();
+                        if now >= pre_slew_time {
+                            break;
+                        }
+
+                        let wait_secs = (pre_slew_time - now).num_seconds();
+                        log::info!(
+                            "Waiting for pre-slew time... {} seconds remaining",
+                            wait_secs
+                        );
+
+                        // Sleep in chunks so we can be responsive
+                        let sleep_ms = std::cmp::min(wait_secs as u64 * 1000, 5000);
+                        std::thread::sleep(Duration::from_millis(sleep_ms));
+                    }
+
+                    // Get the predicted AOS position and slew there
+                    let aos_state = self.get_state_at_time(pass.aos_time)?;
+
+                    // Clamp altitude to safe limits (never go negative)
+                    let safe_alt = aos_state
+                        .horizontal
+                        .altitude
+                        .clamp(self.config.alt_min_limit, self.config.alt_max_limit);
+                    let safe_pos = HorizontalPosition::new(aos_state.horizontal.azimuth, safe_alt);
+
+                    log::info!(
+                        "Pre-slewing to AOS position: Az {:.1}°, Alt {:.1}°",
+                        safe_pos.azimuth,
+                        safe_pos.altitude
+                    );
+
+                    mount.goto_altaz(safe_pos)?;
+
+                    // Wait for slew to complete
+                    while mount.is_slewing()? {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    log::info!("Pre-slew complete, waiting for AOS...");
+
+                    // Wait for AOS
+                    loop {
+                        let now = Utc::now();
+                        if now >= pass.aos_time {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+
+                    // Update state after waiting
+                    state = self.get_current_state()?;
+                }
+                None => {
+                    log::warn!("No passes found in the next 24 hours");
+                    return Err(MountError::BelowHorizon(state.horizontal.altitude));
+                }
+            }
+        } else {
+            // Satellite is already visible, slew to current position
+            // Clamp altitude to safe limits (never go negative)
+            let safe_alt = state
+                .horizontal
+                .altitude
+                .clamp(self.config.alt_min_limit, self.config.alt_max_limit);
+            let safe_pos = HorizontalPosition::new(state.horizontal.azimuth, safe_alt);
+
+            log::info!(
+                "Satellite {} is visible, slewing to current position: Az {:.1}°, Alt {:.1}°",
+                self.get_name(),
+                safe_pos.azimuth,
+                safe_pos.altitude
+            );
+
+            mount.goto_altaz(safe_pos)?;
+
+            // Wait for slew to complete
+            while mount.is_slewing()? {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
+
+        // Initialize cable wrap tracking from current mount position
+        let initial_mount_pos = mount.get_altaz()?;
+        self.initialize_cable_wrap(initial_mount_pos.azimuth);
 
         log::info!(
-            "Starting tracking of {} at {}",
+            "Starting PID tracking of {} at Az {:.2}°, Alt {:.2}°",
             self.get_name(),
-            initial_state
+            state.horizontal.azimuth,
+            state.horizontal.altitude
         );
 
-        // Slew to initial position
-        mount.goto_equatorial(initial_state.equatorial)?;
-
-        // Wait for initial slew to complete
-        while mount.is_slewing()? {
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        // Initialize PID controllers
+        let mut pid_az = PidController::new(
+            self.config.pid_kp_az,
+            self.config.pid_ki_az,
+            self.config.pid_kd_az,
+        );
+        let mut pid_alt = PidController::new(
+            self.config.pid_kp_alt,
+            self.config.pid_ki_alt,
+            self.config.pid_kd_alt,
+        );
 
         // Main tracking loop
         let update_interval = Duration::from_millis(self.config.update_interval_ms);
+        let mut last_update = Instant::now();
 
         loop {
             let loop_start = Instant::now();
+            let dt = last_update.elapsed().as_secs_f64();
+            last_update = loop_start;
 
-            // Get current state with lead time
-            let (position, rates) = self.get_lead_position()?;
+            // Get target satellite position (with lead time compensation)
+            let target_state = self.get_state_at_time(
+                Utc::now()
+                    + chrono::Duration::milliseconds((self.config.lead_time_sec * 1000.0) as i64),
+            )?;
 
-            // Check if still visible
-            let state = self.get_current_state()?;
-            if !state.is_visible {
+            // Check if still visible (use configured minimum, not just 0)
+            if target_state.horizontal.altitude < self.config.alt_min_limit {
                 log::info!(
-                    "Satellite {} below horizon, stopping tracking",
-                    self.get_name()
+                    "Satellite {} below minimum elevation (El: {:.1}° < {:.1}°), stopping tracking",
+                    self.get_name(),
+                    target_state.horizontal.altitude,
+                    self.config.alt_min_limit
                 );
                 break;
             }
 
-            // Update mount
-            if self.config.use_rate_tracking && rates.is_valid_for_satellite() {
-                // Use rate tracking if supported and rates are reasonable
-                mount.set_custom_tracking_rates(rates)?;
-            } else {
-                // Fall back to continuous goto
-                mount.goto_equatorial(position)?;
+            // Get current mount position
+            let current_pos = mount.get_altaz()?;
+
+            // Calculate errors (handle azimuth wrap-around)
+            let mut az_error = target_state.horizontal.azimuth - current_pos.azimuth;
+            // Normalize azimuth error to [-180, 180]
+            if az_error > 180.0 {
+                az_error -= 360.0;
+            } else if az_error < -180.0 {
+                az_error += 360.0;
+            }
+            let alt_error = target_state.horizontal.altitude - current_pos.altitude;
+
+            // Calculate PID corrections (in deg/s)
+            let az_correction = pid_az.update(az_error, dt);
+            let alt_correction = pid_alt.update(alt_error, dt);
+
+            // Apply corrections by slewing to corrected position
+            // We compute target position for next update cycle
+            let corrected_az = current_pos.azimuth
+                + az_correction * (self.config.update_interval_ms as f64 / 1000.0);
+            let corrected_alt = current_pos.altitude
+                + alt_correction * (self.config.update_interval_ms as f64 / 1000.0);
+
+            // Update cable wrap tracking
+            self.update_unwrapped_azimuth(current_pos.azimuth);
+
+            // Check cable wrap limits before moving
+            let cable_check = self.check_cable_wrap(corrected_az);
+
+            let final_az = match cable_check.state {
+                CableWrapState::AtLimit => {
+                    log::warn!(
+                        "Cable wrap limit reached! Unwrapped Az: {:.1}°, Limits: [{:.1}°, {:.1}°]",
+                        cable_check.unwrapped_az,
+                        self.config.az_min_limit,
+                        self.config.az_max_limit
+                    );
+                    log::warn!("Stopping tracking to prevent cable damage.");
+                    // Stop tracking when at limit
+                    break;
+                }
+                CableWrapState::Warning => {
+                    log::warn!(
+                        "Cable wrap WARNING: Approaching limit. Unwrapped Az: {:.1}°, Distance to limits: min={:.1}°, max={:.1}°",
+                        cable_check.unwrapped_az,
+                        cable_check.distance_to_min,
+                        cable_check.distance_to_max
+                    );
+                    corrected_az.rem_euclid(360.0)
+                }
+                CableWrapState::Safe => corrected_az.rem_euclid(360.0),
+            };
+
+            // Clamp altitude to safe limits (NEVER go negative to prevent mount flip)
+            let final_alt =
+                corrected_alt.clamp(self.config.alt_min_limit, self.config.alt_max_limit);
+
+            // Extra safety check - if we're trying to go to very low altitude, warn and stop
+            if final_alt <= 0.0 {
+                log::warn!(
+                    "Altitude would go to {:.1}° (clamped from {:.1}°) - stopping to prevent mount flip",
+                    final_alt,
+                    corrected_alt
+                );
+                break;
             }
 
-            // Log status periodically
-            log::debug!("Tracking: {}", state);
+            // Log tracking status
+            log::debug!(
+                "Track: Target Az={:.2}° Alt={:.2}° | Current Az={:.2}° Alt={:.2}° | Error Az={:.3}° Alt={:.3}° | Unwrapped Az={:.1}°",
+                target_state.horizontal.azimuth,
+                target_state.horizontal.altitude,
+                current_pos.azimuth,
+                current_pos.altitude,
+                az_error,
+                alt_error,
+                self.unwrapped_azimuth
+            );
+
+            let corrected_pos = HorizontalPosition::new(final_az, final_alt);
+
+            // Send goto command (non-blocking micro-slews)
+            mount.goto_altaz(corrected_pos)?;
 
             // Wait for next update
             let elapsed = loop_start.elapsed();
@@ -622,8 +1118,9 @@ impl SatelliteTracker {
 
         let tracking_duration = start_time.elapsed();
         log::info!(
-            "Tracking complete. Duration: {:.1}s",
-            tracking_duration.as_secs_f64()
+            "Tracking complete. Duration: {:.1}s, Final unwrapped Az: {:.1}°",
+            tracking_duration.as_secs_f64(),
+            self.unwrapped_azimuth
         );
 
         Ok(tracking_duration)
@@ -650,33 +1147,13 @@ impl SatelliteTracker {
     }
 }
 
-/// Convert keplemon Epoch to chrono DateTime.
-fn datetime_from_epoch(epoch: Epoch) -> DateTime<Utc> {
-    // Days since 1950 to Unix timestamp
-    // Jan 1, 1950 00:00:00 UTC = -631152000 Unix seconds
-    let unix_seconds = (epoch.days_since_1950 * 86400.0) - 631152000.0;
-    let secs = unix_seconds.floor() as i64;
-    let nsecs = ((unix_seconds - secs as f64) * 1_000_000_000.0) as u32;
-
-    DateTime::from_timestamp(secs, nsecs).unwrap_or_else(|| Utc::now())
-}
-
-/// Convert chrono DateTime to keplemon Epoch.
-fn epoch_from_datetime(dt: DateTime<Utc>) -> Epoch {
-    // Unix timestamp to days since 1950
-    let unix_seconds = dt.timestamp() as f64 + dt.timestamp_subsec_nanos() as f64 / 1_000_000_000.0;
-    let days_since_1950 = (unix_seconds + 631152000.0) / 86400.0;
-
-    Epoch::from_days_since_1950(days_since_1950, TimeSystem::UTC)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // ISS TLE for testing
-    const ISS_LINE1: &str = "1 25544U 98067A   24001.50000000  .00016717  00000-0  10270-3 0  9025";
-    const ISS_LINE2: &str = "2 25544  51.6400 208.9163 0006703  35.6028  75.3281 15.49560066429339";
+    // ISS TLE for testing (valid format with correct checksums)
+    const ISS_LINE1: &str = "1 25544U 98067A   26014.62805721  .00006818  00000+0  13044-3 0  9991";
+    const ISS_LINE2: &str = "2 25544  51.6333 339.6562 0007763  17.9854 342.1408 15.49289811547943";
 
     #[test]
     fn test_create_tracker() {
@@ -731,13 +1208,254 @@ mod tests {
     }
 
     #[test]
-    fn test_epoch_conversion() {
-        let now = Utc::now();
-        let epoch = epoch_from_datetime(now);
-        let converted = datetime_from_epoch(epoch);
+    fn test_get_state() {
+        let mut tracker = SatelliteTracker::from_tle(ISS_LINE1, ISS_LINE2).unwrap();
+        tracker.set_observer_location(34.0522, -118.2437, 71.0);
 
-        // Should be within 1 second
-        let diff = (now - converted).num_seconds().abs();
-        assert!(diff <= 1);
+        // Just verify we can get a state without errors
+        let result = tracker.get_current_state();
+        assert!(result.is_ok());
+
+        let state = result.unwrap();
+        // Range should be positive and reasonable for LEO satellite
+        assert!(state.range_km > 0.0);
+        assert!(state.range_km < 50000.0); // LEO satellite shouldn't be more than ~50000 km away
+    }
+
+    #[test]
+    fn test_pid_controller() {
+        let mut pid = PidController::new(1.0, 0.1, 0.5);
+
+        // First update with error of 10 degrees
+        let correction = pid.update(10.0, 0.1);
+        // Should have a positive correction
+        assert!(correction > 0.0);
+
+        // Reset and verify it clears state
+        pid.reset();
+        assert_eq!(pid.integral, 0.0);
+        assert_eq!(pid.prev_error, 0.0);
+    }
+
+    #[test]
+    fn test_cable_wrap_initialization() {
+        let mut tracker = SatelliteTracker::from_tle(ISS_LINE1, ISS_LINE2).unwrap();
+
+        // Initially not initialized
+        assert!(!tracker.azimuth_initialized);
+
+        // Initialize at 180 degrees
+        tracker.initialize_cable_wrap(180.0);
+        assert!(tracker.azimuth_initialized);
+        assert!((tracker.unwrapped_azimuth - 180.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_cable_wrap_tracking() {
+        let mut tracker = SatelliteTracker::from_tle(ISS_LINE1, ISS_LINE2).unwrap();
+        tracker.initialize_cable_wrap(0.0);
+
+        // Move to 90 degrees (no wrap)
+        tracker.update_unwrapped_azimuth(90.0);
+        assert!((tracker.unwrapped_azimuth - 90.0).abs() < 0.001);
+
+        // Move to 180 degrees
+        tracker.update_unwrapped_azimuth(180.0);
+        assert!((tracker.unwrapped_azimuth - 180.0).abs() < 0.001);
+
+        // Move to 270 degrees
+        tracker.update_unwrapped_azimuth(270.0);
+        assert!((tracker.unwrapped_azimuth - 270.0).abs() < 0.001);
+
+        // Move across 360->0 boundary to 10 degrees (should continue to ~370)
+        tracker.update_unwrapped_azimuth(10.0);
+        assert!((tracker.unwrapped_azimuth - 370.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_cable_wrap_reverse_tracking() {
+        let mut tracker = SatelliteTracker::from_tle(ISS_LINE1, ISS_LINE2).unwrap();
+        tracker.initialize_cable_wrap(180.0);
+
+        // Move backwards to 90 degrees
+        tracker.update_unwrapped_azimuth(90.0);
+        assert!((tracker.unwrapped_azimuth - 90.0).abs() < 0.001);
+
+        // Move backwards across 0/360 boundary to 350 degrees (should be -10 from start)
+        tracker.update_unwrapped_azimuth(350.0);
+        assert!((tracker.unwrapped_azimuth - (-10.0)).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_cable_wrap_limit_check() {
+        let mut tracker = SatelliteTracker::from_tle(ISS_LINE1, ISS_LINE2).unwrap();
+
+        // Set conservative limits
+        let mut config = TrackingConfig::default();
+        config.az_min_limit = -90.0;
+        config.az_max_limit = 450.0;
+        config.enable_cable_wrap_prevention = true;
+        tracker.set_config(config);
+
+        // Initialize at home (0 degrees)
+        tracker.initialize_cable_wrap(0.0);
+
+        // Check a safe position
+        let check = tracker.check_cable_wrap(180.0);
+        assert_eq!(check.state, CableWrapState::Safe);
+
+        // Move close to the max limit by simulating multiple moves around the circle
+        // Start at 0, move through 90, 180, 270, 360(0), 90, 180, 270, 360(0), 90 = 450
+        tracker.update_unwrapped_azimuth(90.0);
+        tracker.update_unwrapped_azimuth(180.0);
+        tracker.update_unwrapped_azimuth(270.0);
+        tracker.update_unwrapped_azimuth(0.0); // First wrap: 360
+        tracker.update_unwrapped_azimuth(90.0); // 450
+
+        // Now we're at unwrapped 450 (the limit), checking going further should be at limit
+        let check = tracker.check_cable_wrap(100.0); // Would try to go to ~460
+        assert_eq!(check.state, CableWrapState::AtLimit);
+    }
+
+    #[test]
+    fn test_cable_wrap_warning() {
+        let mut tracker = SatelliteTracker::from_tle(ISS_LINE1, ISS_LINE2).unwrap();
+
+        let mut config = TrackingConfig::default();
+        config.az_min_limit = -90.0;
+        config.az_max_limit = 450.0;
+        config.enable_cable_wrap_prevention = true;
+        tracker.set_config(config);
+
+        // Initialize and move to near max limit by going around
+        tracker.initialize_cable_wrap(0.0);
+        tracker.update_unwrapped_azimuth(90.0);
+        tracker.update_unwrapped_azimuth(180.0);
+        tracker.update_unwrapped_azimuth(270.0);
+        tracker.update_unwrapped_azimuth(0.0); // 360
+        tracker.update_unwrapped_azimuth(60.0); // 420, within 30 of 450
+
+        // Check current position - should be in warning zone
+        let check = tracker.check_cable_wrap(70.0); // Would be ~430, still in warning
+        assert_eq!(check.state, CableWrapState::Warning);
+    }
+
+    #[test]
+    fn test_cable_wrap_disabled() {
+        let mut tracker = SatelliteTracker::from_tle(ISS_LINE1, ISS_LINE2).unwrap();
+
+        let mut config = TrackingConfig::default();
+        config.enable_cable_wrap_prevention = false;
+        tracker.set_config(config);
+
+        tracker.initialize_cable_wrap(0.0);
+
+        // Even extreme positions should be "safe" when disabled
+        let check = tracker.check_cable_wrap(1000.0);
+        assert_eq!(check.state, CableWrapState::Safe);
+    }
+
+    #[test]
+    fn test_is_position_safe() {
+        let mut tracker = SatelliteTracker::from_tle(ISS_LINE1, ISS_LINE2).unwrap();
+
+        let mut config = TrackingConfig::default();
+        config.az_min_limit = -90.0;
+        config.az_max_limit = 450.0;
+        config.enable_cable_wrap_prevention = true;
+        tracker.set_config(config);
+
+        tracker.initialize_cable_wrap(0.0);
+
+        // Safe position
+        assert!(tracker.is_position_safe(180.0));
+
+        // Move to near limit by going around
+        tracker.update_unwrapped_azimuth(90.0);
+        tracker.update_unwrapped_azimuth(180.0);
+        tracker.update_unwrapped_azimuth(270.0);
+        tracker.update_unwrapped_azimuth(0.0); // 360
+        tracker.update_unwrapped_azimuth(80.0); // 440
+
+        // Position that would exceed limit (440 + ~20 to get to 100 = 460 > 450)
+        assert!(!tracker.is_position_safe(100.0)); // Would be ~460 unwrapped
+    }
+
+    #[test]
+    fn test_altitude_safety() {
+        let mut tracker = SatelliteTracker::from_tle(ISS_LINE1, ISS_LINE2).unwrap();
+
+        // Default config has alt_min_limit = 0.0, alt_max_limit = 90.0
+        assert!(tracker.is_altitude_safe(45.0));
+        assert!(tracker.is_altitude_safe(0.0));
+        assert!(tracker.is_altitude_safe(90.0));
+        assert!(!tracker.is_altitude_safe(-5.0));
+        assert!(!tracker.is_altitude_safe(95.0));
+
+        // Set custom limits
+        let mut config = TrackingConfig::default();
+        config.alt_min_limit = 5.0;
+        config.alt_max_limit = 85.0;
+        tracker.set_config(config);
+
+        assert!(tracker.is_altitude_safe(45.0));
+        assert!(!tracker.is_altitude_safe(0.0)); // Below new minimum
+        assert!(!tracker.is_altitude_safe(90.0)); // Above new maximum
+        assert!(tracker.is_altitude_safe(5.0)); // At minimum
+        assert!(tracker.is_altitude_safe(85.0)); // At maximum
+    }
+
+    #[test]
+    fn test_safe_horizontal_position() {
+        let mut tracker = SatelliteTracker::from_tle(ISS_LINE1, ISS_LINE2).unwrap();
+
+        let mut config = TrackingConfig::default();
+        config.alt_min_limit = 5.0;
+        config.alt_max_limit = 85.0;
+        tracker.set_config(config);
+
+        // Normal position - no clamping needed
+        let pos = tracker.safe_horizontal_position(180.0, 45.0);
+        assert!((pos.azimuth - 180.0).abs() < 0.001);
+        assert!((pos.altitude - 45.0).abs() < 0.001);
+
+        // Negative altitude - should be clamped to minimum
+        let pos = tracker.safe_horizontal_position(90.0, -10.0);
+        assert!((pos.azimuth - 90.0).abs() < 0.001);
+        assert!((pos.altitude - 5.0).abs() < 0.001); // Clamped to min
+
+        // Too high altitude - should be clamped to maximum
+        let pos = tracker.safe_horizontal_position(270.0, 95.0);
+        assert!((pos.azimuth - 270.0).abs() < 0.001);
+        assert!((pos.altitude - 85.0).abs() < 0.001); // Clamped to max
+
+        // Azimuth normalization
+        let pos = tracker.safe_horizontal_position(450.0, 45.0);
+        assert!((pos.azimuth - 90.0).abs() < 0.001); // 450 % 360 = 90
+
+        let pos = tracker.safe_horizontal_position(-90.0, 45.0);
+        assert!((pos.azimuth - 270.0).abs() < 0.001); // -90 + 360 = 270
+    }
+
+    #[test]
+    fn test_safe_horizontal_position_prevents_flip() {
+        let mut tracker = SatelliteTracker::from_tle(ISS_LINE1, ISS_LINE2).unwrap();
+
+        // With default limits (0 to 90), negative altitude is clamped to 0
+        let pos = tracker.safe_horizontal_position(180.0, -30.0);
+        assert!(pos.altitude >= 0.0);
+
+        // Set a safety margin minimum
+        let mut config = TrackingConfig::default();
+        config.alt_min_limit = 5.0;
+        tracker.set_config(config);
+
+        // Now even 0 would be clamped to 5
+        let pos = tracker.safe_horizontal_position(180.0, 0.0);
+        assert!((pos.altitude - 5.0).abs() < 0.001);
+
+        // Negative altitude definitely clamped
+        let pos = tracker.safe_horizontal_position(180.0, -45.0);
+        assert!((pos.altitude - 5.0).abs() < 0.001);
     }
 }

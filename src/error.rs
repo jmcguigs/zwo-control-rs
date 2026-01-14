@@ -45,6 +45,10 @@ pub enum MountError {
     #[error("Target is below horizon (elevation: {0}°)")]
     BelowHorizon(f64),
 
+    /// Cable wrap limit reached
+    #[error("Cable wrap limit reached at azimuth {0}° (limits: {1}° to {2}°)")]
+    CableWrapLimit(f64, f64, f64),
+
     /// Mount limit exceeded
     #[error("Mount limit exceeded: {0}")]
     LimitExceeded(String),

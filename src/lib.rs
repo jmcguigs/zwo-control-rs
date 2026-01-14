@@ -2,7 +2,7 @@
 //!
 //! This library provides a comprehensive interface for controlling ZWO telescope mounts
 //! via serial communication, with built-in support for satellite tracking using the
-//! `keplemon` crate for TLE propagation.
+//! `space-dust` crate for TLE/SGP4 propagation.
 //!
 //! # Features
 //!
@@ -114,7 +114,10 @@ pub use error::{MountError, MountResult};
 pub use mock_mount::MockMount;
 pub use mount::{Mount, MountStatus, SimulatedMount, SiteLocation};
 pub use protocol::{Direction, MountMode, SlewRate, TrackingRate};
-pub use satellite_tracker::{SatellitePass, SatelliteTracker, TrackingConfig, TrackingState};
+pub use satellite_tracker::{
+    CableWrapCheck, CableWrapState, PidController, SatellitePass, SatelliteTracker, TrackingConfig,
+    TrackingState,
+};
 pub use serial_mount::{SerialConfig, SerialMount};
 
 /// Convenience function to create an RA value from hours, minutes, seconds.

@@ -1,6 +1,6 @@
 # ZWO Mount Control
 
-A Rust library for controlling ZWO AM5/AM3 telescope mounts via serial communication, with built-in support for satellite tracking using the `keplemon` crate for TLE/SGP4 propagation.
+A Rust library for controlling ZWO AM5/AM3 telescope mounts via serial communication, with built-in support for satellite tracking using the `space-dust` crate for TLE/SGP4 propagation.
 
 ## Features
 
@@ -98,11 +98,7 @@ cargo run --example satellite_tracking -- 25544  # ISS
 cargo run --example satellite_tracking -- 20580  # Hubble Space Telescope
 ```
 
-**Note:** The satellite tracking example requires an SGP4 license file from Space-Track.org:
-
-1. Create an account at https://www.space-track.org
-2. Download `SGP4_Open_License.txt` from the site
-3. Place it in the current working directory
+The example fetches TLE data from Celestrak and demonstrates satellite position calculations and pass predictions.
 
 ## Module Overview
 
@@ -144,7 +140,7 @@ sudo usermod -a -G dialout $USER
 
 ## Dependencies
 
-- `keplemon` - Satellite propagation (SGP4/TLE)
+- `space-dust` - Satellite propagation (SGP4/TLE)
 - `serialport` - Serial communication
 - `chrono` - Date/time handling
 - `thiserror` - Error types

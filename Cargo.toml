@@ -1,6 +1,6 @@
 [package]
 name = "zwo_mount_control"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Rust library for controlling ZWO AM5/AM3 telescope mounts with satellite tracking support"
 license = "MIT"
@@ -10,7 +10,7 @@ categories = ["science", "hardware-support"]
 
 [dependencies]
 # Satellite propagation and astrodynamics
-keplemon = "3.1.1"
+space-dust = "0.1"
 
 # Serial port communication
 serialport = "4.7"
