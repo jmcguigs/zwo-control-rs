@@ -1249,7 +1249,7 @@ checksum = "bd8f3f50b848df28f887acb68e41201b5aea6bc8a8dacc00fb40635ff9a72fea"
 
 [[package]]
 name = "zwo_mount_control"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "approx",
  "chrono",

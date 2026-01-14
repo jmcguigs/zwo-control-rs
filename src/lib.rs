@@ -116,7 +116,7 @@ pub use mount::{Mount, MountStatus, SimulatedMount, SiteLocation};
 pub use protocol::{Direction, MountMode, SlewRate, TrackingRate};
 pub use satellite_tracker::{
     CableWrapCheck, CableWrapState, PidController, SatellitePass, SatelliteTracker, TrackingConfig,
-    TrackingState,
+    TrackingMode, TrackingState,
 };
 pub use serial_mount::{SerialConfig, SerialMount};
 

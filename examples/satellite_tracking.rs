@@ -26,7 +26,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use zwo_mount_control::{
-    CableWrapState, MockMount, Mount, SatelliteTracker, SerialMount, SiteLocation, TrackingConfig,
+    CableWrapState, MockMount, Mount, SatelliteTracker, SerialMount, SiteLocation, SlewRate,
+    TrackingConfig, TrackingMode,
 };
 
 // Observer location - modify for your location
@@ -198,19 +199,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Configure tracking with PID settings and cable wrap limits
     let config = TrackingConfig {
         min_elevation: 10.0,
-        update_interval_ms: 100,
-        lead_time_sec: 0.5,
+        update_interval_ms: 50,   // Faster updates for LEO tracking
+        lead_time_sec: 0.3,       // Shorter lead time with guide pulses
         use_rate_tracking: false, // Use PID tracking instead
         max_slew_rate: 5.0,
         pre_slew_sec: 30.0, // Slew to position 30 seconds before AOS
-        // PID gains for azimuth tracking
-        pid_kp_az: 2.0,
-        pid_ki_az: 0.1,
-        pid_kd_az: 0.5,
+        // PID gains for azimuth tracking (tuned for guide pulse mode)
+        pid_kp_az: 3.0,  // Higher P gain for faster response
+        pid_ki_az: 0.05, // Lower I to reduce overshoot
+        pid_kd_az: 0.3,
         // PID gains for altitude tracking
-        pid_kp_alt: 2.0,
-        pid_ki_alt: 0.1,
-        pid_kd_alt: 0.5,
+        pid_kp_alt: 3.0,
+        pid_ki_alt: 0.05,
+        pid_kd_alt: 0.3,
         // Cable wrap prevention - conservative limits to protect cables
         // These limits are relative to home position (0°)
         // -90° to +450° allows ~1.5 rotations in either direction from home
@@ -221,10 +222,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         alt_min_limit: 5.0,
         alt_max_limit: 85.0,
         enable_cable_wrap_prevention: true,
+        // Motion tracking mode - BEST for fast LEO satellite tracking
+        // Uses continuous move commands at configurable slew rate
+        // Much faster than guide pulses which are limited to ~0.004 deg/sec
+        tracking_mode: TrackingMode::Motion,
+        use_guide_pulse_tracking: false, // Legacy, use tracking_mode instead
+        guide_rate: 0.9,
+        max_guide_pulse_ms: 500,
+        guide_pulse_deadband: 0.02,
+        // Motion tracking settings
+        motion_slew_rate: 7,         // Rate 7 for fast LEO (rate 6=FIND, 9=MAX)
+        motion_start_threshold: 0.1, // Start moving when error > 0.1°
+        motion_stop_threshold: 0.03, // Stop when error < 0.03° (hysteresis)
     };
     println!(
         "Cable wrap limits: Az [{:.0}°, {:.0}°], Alt [{:.0}°, {:.0}°]",
         config.az_min_limit, config.az_max_limit, config.alt_min_limit, config.alt_max_limit
+    );
+    println!(
+        "Tracking mode: {:?} (slew rate: {})",
+        config.tracking_mode, config.motion_slew_rate
     );
     tracker.set_config(config.clone());
 
@@ -314,6 +331,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Setting Alt-Az mode...");
     mount.set_altaz_mode()?;
     println!("  Alt-Az mode set ✓");
+
+    // Set maximum slew rate for fast homing
+    println!("Setting maximum slew rate...");
+    mount.set_slew_rate(SlewRate::MAX)?;
+    println!("  Slew rate set to maximum ✓");
 
     // Home the mount
     println!("Homing mount...");

@@ -38,6 +38,19 @@ use space_dust::tle::Tle;
 use crate::coordinates::{EquatorialPosition, HorizontalPosition, TrackingRates};
 use crate::error::{MountError, MountResult};
 use crate::mount::{Mount, SiteLocation};
+use crate::protocol::{Direction, SlewRate};
+
+/// Tracking mode for satellite tracking
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum TrackingMode {
+    /// Use goto_altaz commands for micro-slews (original behavior)
+    #[default]
+    Goto,
+    /// Use guide pulses (too slow for LEO satellites)
+    GuidePulse,
+    /// Use continuous motion commands with slew rate control (best for LEO)
+    Motion,
+}
 
 /// Minimum elevation angle (degrees) for satellite visibility.
 pub const DEFAULT_MIN_ELEVATION: f64 = 10.0;
@@ -276,6 +289,29 @@ pub struct TrackingConfig {
     pub alt_max_limit: f64,
     /// Enable cable wrap prevention
     pub enable_cable_wrap_prevention: bool,
+    /// Tracking mode selection
+    pub tracking_mode: TrackingMode,
+    /// Use guide pulses for PID tracking instead of goto commands.
+    /// DEPRECATED: Use tracking_mode = TrackingMode::GuidePulse instead
+    pub use_guide_pulse_tracking: bool,
+    /// Guide rate to use for guide pulse tracking (fraction of sidereal, 0.1-0.9)
+    /// Higher values allow faster corrections but may be less precise.
+    pub guide_rate: f64,
+    /// Maximum guide pulse duration in milliseconds (1-9999)
+    /// Limits the maximum correction per update cycle.
+    pub max_guide_pulse_ms: u32,
+    /// Minimum error threshold (degrees) before applying corrections.
+    /// Helps prevent oscillation from tiny corrections.
+    pub guide_pulse_deadband: f64,
+    /// Slew rate for motion tracking mode (0-9, where 9 is fastest)
+    /// Rate 6 (FIND) is good for LEO, rate 9 (MAX) for very fast satellites
+    pub motion_slew_rate: u8,
+    /// Error threshold to start motion (degrees)
+    /// Below this, no motion commands are sent
+    pub motion_start_threshold: f64,
+    /// Error threshold to stop motion (degrees)
+    /// When error drops below this, motion stops (should be < start_threshold)
+    pub motion_stop_threshold: f64,
 }
 
 impl Default for TrackingConfig {
@@ -300,6 +336,17 @@ impl Default for TrackingConfig {
             alt_min_limit: DEFAULT_ALT_MIN_LIMIT,
             alt_max_limit: DEFAULT_ALT_MAX_LIMIT,
             enable_cable_wrap_prevention: true,
+            // Tracking mode - Motion is best for LEO satellites
+            tracking_mode: TrackingMode::default(),
+            // Guide pulse tracking settings (legacy, use tracking_mode instead)
+            use_guide_pulse_tracking: false,
+            guide_rate: 0.9,
+            max_guide_pulse_ms: 1000,
+            guide_pulse_deadband: 0.01,
+            // Motion tracking settings for LEO satellites
+            motion_slew_rate: 6, // FIND rate - good balance of speed/precision
+            motion_start_threshold: 0.1, // Start moving when error > 0.1°
+            motion_stop_threshold: 0.05, // Stop moving when error < 0.05°
         }
     }
 }
@@ -861,6 +908,10 @@ impl SatelliteTracker {
         // Ensure mount is in Alt-Az mode for satellite tracking
         mount.set_altaz_mode()?;
 
+        // Set maximum slew rate for fast initial slew to satellite position
+        log::info!("Setting maximum slew rate for initial slew");
+        mount.set_slew_rate(SlewRate::MAX)?;
+
         // Check current state
         let mut state = self.get_current_state()?;
 
@@ -976,8 +1027,37 @@ impl SatelliteTracker {
         let initial_mount_pos = mount.get_altaz()?;
         self.initialize_cable_wrap(initial_mount_pos.azimuth);
 
+        // Determine effective tracking mode
+        let tracking_mode = if self.config.use_guide_pulse_tracking {
+            TrackingMode::GuidePulse // Legacy compatibility
+        } else {
+            self.config.tracking_mode
+        };
+
+        // Set up for the selected tracking mode
+        match tracking_mode {
+            TrackingMode::GuidePulse => {
+                log::info!(
+                    "Setting guide rate to {:.1}x sidereal for guide pulse tracking",
+                    self.config.guide_rate
+                );
+                mount.set_guide_rate(self.config.guide_rate)?;
+            }
+            TrackingMode::Motion => {
+                log::info!(
+                    "Setting slew rate to {} for motion tracking",
+                    self.config.motion_slew_rate
+                );
+                mount.set_slew_rate(SlewRate::new(self.config.motion_slew_rate))?;
+            }
+            TrackingMode::Goto => {
+                // No special setup needed for goto mode
+            }
+        }
+
         log::info!(
-            "Starting PID tracking of {} at Az {:.2}°, Alt {:.2}°",
+            "Starting {:?} tracking of {} at Az {:.2}°, Alt {:.2}°",
+            tracking_mode,
             self.get_name(),
             state.horizontal.azimuth,
             state.horizontal.altitude
@@ -995,14 +1075,54 @@ impl SatelliteTracker {
             self.config.pid_kd_alt,
         );
 
+        // For guide pulse tracking, adjust PID output limits based on guide rate
+        // Guide pulses have different dynamics than goto commands
+        if self.config.use_guide_pulse_tracking {
+            // Sidereal rate is ~15 arcsec/sec = 0.00417 deg/sec
+            // Guide rate is a multiplier of this
+            // We want PID output in degrees, then convert to pulse duration
+            pid_az.output_limit = 10.0; // Allow larger corrections for fast LEO
+            pid_alt.output_limit = 10.0;
+        }
+
         // Main tracking loop
         let update_interval = Duration::from_millis(self.config.update_interval_ms);
         let mut last_update = Instant::now();
+        let mut loop_count: u64 = 0;
+
+        log::info!(
+            "PID config: Kp_az={:.2}, Ki_az={:.3}, Kd_az={:.2}, Kp_alt={:.2}, Ki_alt={:.3}, Kd_alt={:.2}",
+            self.config.pid_kp_az,
+            self.config.pid_ki_az,
+            self.config.pid_kd_az,
+            self.config.pid_kp_alt,
+            self.config.pid_ki_alt,
+            self.config.pid_kd_alt
+        );
+        log::info!(
+            "Tracking config: update_interval={}ms, lead_time={:.2}s, mode={:?}",
+            self.config.update_interval_ms,
+            self.config.lead_time_sec,
+            tracking_mode
+        );
+        if tracking_mode == TrackingMode::Motion {
+            log::info!(
+                "Motion config: slew_rate={}, start_threshold={:.3}°, stop_threshold={:.3}°",
+                self.config.motion_slew_rate,
+                self.config.motion_start_threshold,
+                self.config.motion_stop_threshold
+            );
+        }
+
+        // Track current motion state for Motion mode
+        let mut az_moving: Option<Direction> = None;
+        let mut alt_moving: Option<Direction> = None;
 
         loop {
             let loop_start = Instant::now();
             let dt = last_update.elapsed().as_secs_f64();
             last_update = loop_start;
+            loop_count += 1;
 
             // Get target satellite position (with lead time compensation)
             let target_state = self.get_state_at_time(
@@ -1034,24 +1154,13 @@ impl SatelliteTracker {
             }
             let alt_error = target_state.horizontal.altitude - current_pos.altitude;
 
-            // Calculate PID corrections (in deg/s)
-            let az_correction = pid_az.update(az_error, dt);
-            let alt_correction = pid_alt.update(alt_error, dt);
-
-            // Apply corrections by slewing to corrected position
-            // We compute target position for next update cycle
-            let corrected_az = current_pos.azimuth
-                + az_correction * (self.config.update_interval_ms as f64 / 1000.0);
-            let corrected_alt = current_pos.altitude
-                + alt_correction * (self.config.update_interval_ms as f64 / 1000.0);
-
             // Update cable wrap tracking
             self.update_unwrapped_azimuth(current_pos.azimuth);
 
             // Check cable wrap limits before moving
-            let cable_check = self.check_cable_wrap(corrected_az);
+            let cable_check = self.check_cable_wrap(current_pos.azimuth + az_error);
 
-            let final_az = match cable_check.state {
+            match cable_check.state {
                 CableWrapState::AtLimit => {
                     log::warn!(
                         "Cable wrap limit reached! Unwrapped Az: {:.1}°, Limits: [{:.1}°, {:.1}°]",
@@ -1060,7 +1169,6 @@ impl SatelliteTracker {
                         self.config.az_max_limit
                     );
                     log::warn!("Stopping tracking to prevent cable damage.");
-                    // Stop tracking when at limit
                     break;
                 }
                 CableWrapState::Warning => {
@@ -1070,41 +1178,311 @@ impl SatelliteTracker {
                         cable_check.distance_to_min,
                         cable_check.distance_to_max
                     );
-                    corrected_az.rem_euclid(360.0)
                 }
-                CableWrapState::Safe => corrected_az.rem_euclid(360.0),
-            };
-
-            // Clamp altitude to safe limits (NEVER go negative to prevent mount flip)
-            let final_alt =
-                corrected_alt.clamp(self.config.alt_min_limit, self.config.alt_max_limit);
-
-            // Extra safety check - if we're trying to go to very low altitude, warn and stop
-            if final_alt <= 0.0 {
-                log::warn!(
-                    "Altitude would go to {:.1}° (clamped from {:.1}°) - stopping to prevent mount flip",
-                    final_alt,
-                    corrected_alt
-                );
-                break;
+                CableWrapState::Safe => {}
             }
 
-            // Log tracking status
-            log::debug!(
-                "Track: Target Az={:.2}° Alt={:.2}° | Current Az={:.2}° Alt={:.2}° | Error Az={:.3}° Alt={:.3}° | Unwrapped Az={:.1}°",
-                target_state.horizontal.azimuth,
-                target_state.horizontal.altitude,
-                current_pos.azimuth,
-                current_pos.altitude,
-                az_error,
-                alt_error,
-                self.unwrapped_azimuth
-            );
+            // Log tracking status - use info level every 20 iterations for visibility
+            if loop_count % 20 == 1 {
+                log::info!(
+                    "[{}] Target Az={:.2}° Alt={:.2}° | Mount Az={:.2}° Alt={:.2}° | Error Az={:.3}° Alt={:.3}° | dt={:.3}s",
+                    loop_count,
+                    target_state.horizontal.azimuth,
+                    target_state.horizontal.altitude,
+                    current_pos.azimuth,
+                    current_pos.altitude,
+                    az_error,
+                    alt_error,
+                    dt
+                );
+            } else {
+                log::debug!(
+                    "[{}] Target Az={:.2}° Alt={:.2}° | Mount Az={:.2}° Alt={:.2}° | Error Az={:.3}° Alt={:.3}° | dt={:.3}s",
+                    loop_count,
+                    target_state.horizontal.azimuth,
+                    target_state.horizontal.altitude,
+                    current_pos.azimuth,
+                    current_pos.altitude,
+                    az_error,
+                    alt_error,
+                    dt
+                );
+            }
 
-            let corrected_pos = HorizontalPosition::new(final_az, final_alt);
+            if tracking_mode == TrackingMode::Motion {
+                // Motion tracking mode - use continuous move commands
+                // This is much faster than guide pulses for LEO satellites
 
-            // Send goto command (non-blocking micro-slews)
-            mount.goto_altaz(corrected_pos)?;
+                // Azimuth control
+                let az_abs_error = az_error.abs();
+                let desired_az_dir = if az_error > 0.0 {
+                    Some(Direction::East)
+                } else if az_error < 0.0 {
+                    Some(Direction::West)
+                } else {
+                    None
+                };
+
+                // Determine if we should be moving in azimuth
+                let should_move_az = az_abs_error > self.config.motion_start_threshold
+                    || (az_moving.is_some() && az_abs_error > self.config.motion_stop_threshold);
+
+                if should_move_az {
+                    if let Some(dir) = desired_az_dir {
+                        // Check if we need to change direction or start moving
+                        if az_moving != Some(dir) {
+                            // Stop current motion if moving opposite direction
+                            if let Some(old_dir) = az_moving {
+                                log::debug!(
+                                    "[{}] Az STOP: {} (changing direction)",
+                                    loop_count,
+                                    old_dir
+                                );
+                                mount.stop_axis(old_dir)?;
+                            }
+                            // Start moving in new direction
+                            log::info!(
+                                "[{}] Az MOVE: {} (error={:.3}°, threshold={:.3}°)",
+                                loop_count,
+                                dir,
+                                az_error,
+                                self.config.motion_start_threshold
+                            );
+                            mount.move_axis(dir)?;
+                            az_moving = Some(dir);
+                        }
+                    }
+                } else if az_moving.is_some() {
+                    // Error is small enough, stop azimuth motion
+                    let dir = az_moving.unwrap();
+                    log::info!(
+                        "[{}] Az STOP: {} (error={:.3}° < threshold={:.3}°)",
+                        loop_count,
+                        dir,
+                        az_abs_error,
+                        self.config.motion_stop_threshold
+                    );
+                    mount.stop_axis(dir)?;
+                    az_moving = None;
+                }
+
+                // Altitude control
+                let alt_abs_error = alt_error.abs();
+                let desired_alt_dir = if alt_error > 0.0 {
+                    Some(Direction::North)
+                } else if alt_error < 0.0 {
+                    Some(Direction::South)
+                } else {
+                    None
+                };
+
+                // Determine if we should be moving in altitude
+                let should_move_alt = alt_abs_error > self.config.motion_start_threshold
+                    || (alt_moving.is_some() && alt_abs_error > self.config.motion_stop_threshold);
+
+                // Safety check for altitude
+                let alt_safe = !(desired_alt_dir == Some(Direction::South)
+                    && current_pos.altitude <= self.config.alt_min_limit + 1.0);
+
+                if should_move_alt && alt_safe {
+                    if let Some(dir) = desired_alt_dir {
+                        // Check if we need to change direction or start moving
+                        if alt_moving != Some(dir) {
+                            // Stop current motion if moving opposite direction
+                            if let Some(old_dir) = alt_moving {
+                                log::debug!(
+                                    "[{}] Alt STOP: {} (changing direction)",
+                                    loop_count,
+                                    old_dir
+                                );
+                                mount.stop_axis(old_dir)?;
+                            }
+                            // Start moving in new direction
+                            log::info!(
+                                "[{}] Alt MOVE: {} (error={:.3}°, threshold={:.3}°)",
+                                loop_count,
+                                dir,
+                                alt_error,
+                                self.config.motion_start_threshold
+                            );
+                            mount.move_axis(dir)?;
+                            alt_moving = Some(dir);
+                        }
+                    }
+                } else if alt_moving.is_some() {
+                    // Error is small enough or unsafe, stop altitude motion
+                    let dir = alt_moving.unwrap();
+                    log::info!(
+                        "[{}] Alt STOP: {} (error={:.3}° < threshold={:.3}° or safety)",
+                        loop_count,
+                        dir,
+                        alt_abs_error,
+                        self.config.motion_stop_threshold
+                    );
+                    mount.stop_axis(dir)?;
+                    alt_moving = None;
+                }
+            } else if tracking_mode == TrackingMode::GuidePulse {
+                // Guide pulse tracking mode - faster response for LEO satellites
+                // Calculate PID corrections (output is in degrees of error to correct)
+                let az_correction = pid_az.update(az_error, dt);
+                let alt_correction = pid_alt.update(alt_error, dt);
+
+                log::debug!(
+                    "[{}] PID output: az_correction={:.4}°, alt_correction={:.4}° (limits: ±{:.1}°)",
+                    loop_count,
+                    az_correction,
+                    alt_correction,
+                    pid_az.output_limit
+                );
+
+                // Convert corrections to guide pulse durations
+                // Guide rate is fraction of sidereal (15 arcsec/sec = 0.00417 deg/sec)
+                // So at guide_rate = 0.9, we move at 0.9 * 0.00417 = 0.00375 deg/sec
+                // But in Alt-Az mode, guide pulses move the physical axes directly
+                // Typical guide speed is around 0.5-1 deg/sec at max guide rate
+                // We'll use an empirical conversion factor that can be tuned
+                let guide_speed_deg_per_sec = self.config.guide_rate * 1.0; // ~1 deg/sec at max rate
+
+                // Apply azimuth correction via guide pulses (East/West)
+                if az_correction.abs() > self.config.guide_pulse_deadband {
+                    // Calculate pulse duration: time = distance / speed
+                    let az_pulse_ms_raw =
+                        ((az_correction.abs() / guide_speed_deg_per_sec) * 1000.0) as u32;
+                    let az_pulse_ms = az_pulse_ms_raw.min(self.config.max_guide_pulse_ms).max(1);
+
+                    // Determine direction: positive error means target is East of current
+                    // In Alt-Az mode: East pulse moves mount East (increases Az)
+                    let az_direction = if az_correction > 0.0 {
+                        Direction::East
+                    } else {
+                        Direction::West
+                    };
+
+                    log::info!(
+                        "[{}] Az PULSE: {} {}ms (raw: {}ms) | error={:.3}° correction={:.3}° speed={:.3}°/s",
+                        loop_count,
+                        az_direction,
+                        az_pulse_ms,
+                        az_pulse_ms_raw,
+                        az_error,
+                        az_correction,
+                        guide_speed_deg_per_sec
+                    );
+                    mount.guide_pulse(az_direction, az_pulse_ms)?;
+                } else {
+                    log::debug!(
+                        "[{}] Az SKIP: correction {:.4}° below deadband {:.4}°",
+                        loop_count,
+                        az_correction.abs(),
+                        self.config.guide_pulse_deadband
+                    );
+                }
+
+                // Apply altitude correction via guide pulses (North/South)
+                if alt_correction.abs() > self.config.guide_pulse_deadband {
+                    // Calculate pulse duration
+                    let alt_pulse_ms_raw =
+                        ((alt_correction.abs() / guide_speed_deg_per_sec) * 1000.0) as u32;
+                    let alt_pulse_ms = alt_pulse_ms_raw.min(self.config.max_guide_pulse_ms).max(1);
+
+                    // Determine direction: positive error means target is higher
+                    // In Alt-Az mode: North pulse increases altitude
+                    let alt_direction = if alt_correction > 0.0 {
+                        Direction::North
+                    } else {
+                        Direction::South
+                    };
+
+                    // Safety check - don't pulse if it would take us below minimum altitude
+                    if alt_direction == Direction::South
+                        && current_pos.altitude <= self.config.alt_min_limit + 1.0
+                    {
+                        log::warn!(
+                            "[{}] Alt BLOCKED: South pulse blocked - altitude {:.1}° near minimum limit {:.1}°",
+                            loop_count,
+                            current_pos.altitude,
+                            self.config.alt_min_limit
+                        );
+                    } else {
+                        log::info!(
+                            "[{}] Alt PULSE: {} {}ms (raw: {}ms) | error={:.3}° correction={:.3}° speed={:.3}°/s",
+                            loop_count,
+                            alt_direction,
+                            alt_pulse_ms,
+                            alt_pulse_ms_raw,
+                            alt_error,
+                            alt_correction,
+                            guide_speed_deg_per_sec
+                        );
+                        mount.guide_pulse(alt_direction, alt_pulse_ms)?;
+                    }
+                } else {
+                    log::debug!(
+                        "[{}] Alt SKIP: correction {:.4}° below deadband {:.4}°",
+                        loop_count,
+                        alt_correction.abs(),
+                        self.config.guide_pulse_deadband
+                    );
+                }
+            } else {
+                // Goto tracking mode - original behavior using micro-slews
+                // Calculate PID corrections (in deg/s)
+                let az_correction = pid_az.update(az_error, dt);
+                let alt_correction = pid_alt.update(alt_error, dt);
+
+                log::debug!(
+                    "[{}] PID output: az_correction={:.4}°/s, alt_correction={:.4}°/s (limits: ±{:.1}°/s)",
+                    loop_count,
+                    az_correction,
+                    alt_correction,
+                    pid_az.output_limit
+                );
+
+                // Apply corrections by slewing to corrected position
+                // We compute target position for next update cycle
+                let correction_time = self.config.update_interval_ms as f64 / 1000.0;
+                let az_delta = az_correction * correction_time;
+                let alt_delta = alt_correction * correction_time;
+                let corrected_az = current_pos.azimuth + az_delta;
+                let corrected_alt = current_pos.altitude + alt_delta;
+
+                // Normalize azimuth to [0, 360)
+                let final_az = corrected_az.rem_euclid(360.0);
+
+                // Clamp altitude to safe limits (NEVER go negative to prevent mount flip)
+                let final_alt =
+                    corrected_alt.clamp(self.config.alt_min_limit, self.config.alt_max_limit);
+
+                // Extra safety check - if we're trying to go to very low altitude, warn and stop
+                if final_alt <= 0.0 {
+                    log::warn!(
+                        "Altitude would go to {:.1}° (clamped from {:.1}°) - stopping to prevent mount flip",
+                        final_alt,
+                        corrected_alt
+                    );
+                    break;
+                }
+
+                let corrected_pos = HorizontalPosition::new(final_az, final_alt);
+
+                // Log goto command every 20 iterations
+                if loop_count % 20 == 1 {
+                    log::info!(
+                        "[{}] GOTO: Az {:.3}° -> {:.3}° (Δ{:.4}°), Alt {:.3}° -> {:.3}° (Δ{:.4}°)",
+                        loop_count,
+                        current_pos.azimuth,
+                        final_az,
+                        az_delta,
+                        current_pos.altitude,
+                        final_alt,
+                        alt_delta
+                    );
+                }
+
+                // Send goto command (non-blocking micro-slews)
+                mount.goto_altaz(corrected_pos)?;
+            }
 
             // Wait for next update
             let elapsed = loop_start.elapsed();
@@ -1113,7 +1491,11 @@ impl SatelliteTracker {
             }
         }
 
-        // Stop tracking
+        // Stop all motion and tracking
+        if tracking_mode == TrackingMode::Motion {
+            log::info!("Stopping all axis motion");
+            mount.stop_all()?;
+        }
         mount.tracking_off()?;
 
         let tracking_duration = start_time.elapsed();
@@ -1457,5 +1839,55 @@ mod tests {
         // Negative altitude definitely clamped
         let pos = tracker.safe_horizontal_position(180.0, -45.0);
         assert!((pos.altitude - 5.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_guide_pulse_tracking_config() {
+        // Test default configuration
+        let config = TrackingConfig::default();
+        assert!(!config.use_guide_pulse_tracking); // Disabled by default
+        assert!((config.guide_rate - 0.9).abs() < 0.001);
+        assert_eq!(config.max_guide_pulse_ms, 1000);
+        assert!((config.guide_pulse_deadband - 0.01).abs() < 0.001);
+
+        // Test LEO-optimized configuration
+        let leo_config = TrackingConfig {
+            use_guide_pulse_tracking: true,
+            guide_rate: 0.9,
+            max_guide_pulse_ms: 500,
+            guide_pulse_deadband: 0.02,
+            update_interval_ms: 50, // Faster updates for LEO
+            lead_time_sec: 0.3,     // Shorter lead time
+            pid_kp_az: 3.0,         // Higher P gain
+            pid_ki_az: 0.05,        // Lower I gain
+            pid_kd_az: 0.3,
+            pid_kp_alt: 3.0,
+            pid_ki_alt: 0.05,
+            pid_kd_alt: 0.3,
+            ..TrackingConfig::default()
+        };
+
+        assert!(leo_config.use_guide_pulse_tracking);
+        assert_eq!(leo_config.max_guide_pulse_ms, 500);
+        assert_eq!(leo_config.update_interval_ms, 50);
+    }
+
+    #[test]
+    fn test_pid_controller_output_limits() {
+        let mut pid = PidController::new(10.0, 0.0, 0.0); // High P gain
+
+        // Default output limit is 5.0
+        assert!((pid.output_limit - 5.0).abs() < 0.001);
+
+        // Large error should be clamped to output limit
+        let correction = pid.update(100.0, 0.1);
+        assert!(correction <= 5.0);
+        assert!(correction >= -5.0);
+
+        // Test with custom output limit (as used in guide pulse mode)
+        pid.output_limit = 10.0;
+        pid.reset();
+        let correction = pid.update(100.0, 0.1);
+        assert!(correction <= 10.0);
     }
 }
