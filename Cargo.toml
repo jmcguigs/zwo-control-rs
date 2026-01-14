@@ -1,0 +1,51 @@
+[package]
+name = "zwo_mount_control"
+version = "0.1.0"
+edition = "2021"
+description = "Rust library for controlling ZWO AM5/AM3 telescope mounts with satellite tracking support"
+license = "MIT"
+repository = "https://github.com/jmcguigs/zwo_mount_control"
+keywords = ["telescope", "astronomy", "zwo", "satellite", "tracking"]
+categories = ["science", "hardware-support"]
+
+[dependencies]
+# Satellite propagation and astrodynamics
+keplemon = "3.1.1"
+
+# Serial port communication
+serialport = "4.7"
+
+# Error handling
+thiserror = "2.0"
+
+# Time handling
+chrono = { version = "0.4", features = ["serde"] }
+
+# Async runtime (optional, for async serial operations)
+tokio = { version = "1.44", features = ["rt", "sync", "time", "macros"], optional = true }
+
+# Logging
+log = "0.4"
+env_logger = "0.11"
+
+# Serialization (for config files)
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# HTTP client (for fetching TLE data)
+ureq = "2.12"
+
+[dev-dependencies]
+approx = "0.5"
+
+[features]
+default = []
+async = ["tokio"]
+
+[[example]]
+name = "basic_control"
+path = "examples/basic_control.rs"
+
+[[example]]
+name = "satellite_tracking"
+path = "examples/satellite_tracking.rs"
